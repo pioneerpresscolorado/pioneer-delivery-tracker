@@ -3472,6 +3472,21 @@
         </form>
         <p id="adminAccessMessage" role="status"></p>
         <div id="adminAccessList"></div>
+        <h3>Staff Roles</h3>
+        <p class="contact-note">Shipping and admins get a pop-up and an email when someone outside shipping adds a delivery or pickup. Drivers only get alerts for pickups on the day they pick them up. Everyone else only gets alerts about jobs they added.</p>
+        <form id="staffRolesForm" class="form-grid">
+          <label for="staffRoleEmail">User email</label>
+          <input id="staffRoleEmail" type="email" required autocomplete="off" />
+          <label for="staffRoleSelect">Role</label>
+          <select id="staffRoleSelect">
+            <option value="shipping">Shipping</option>
+            <option value="driver">Driver</option>
+            <option value="other">Other (only their own jobs)</option>
+          </select>
+          <button class="primary-btn" type="submit">Save Role</button>
+        </form>
+        <p id="staffRolesMessage" role="status"></p>
+        <div id="staffRolesList"></div>
       </div>
     </div>
   </div>
@@ -3723,13 +3738,38 @@
       "jsorelle@pioneerpresscolorado.com",
       "cristina@pioneerpresscolorado.com"
     ]);
+    // Who is shipping / a driver. Admins change this in User Settings › Staff Roles
+    // (saved in the staffRoles collection, which overrides these defaults).
+    const DEFAULT_STAFF_ROLES = {
+      "jsorelle@pioneerpresscolorado.com": "shipping",
+      "shipping@pioneerpresscolorado.com": "shipping",
+      "brent@pioneerpresscolorado.com": "shipping",
+      "ricardoruiz7908@gmail.com": "driver",
+      "kevrazy@yahoo.com": "driver"
+    };
+    let staffRoleDocs = {};
+    let staffRolesSubscription = null;
+    function effectiveStaffRoles() {
+      const roles = { ...DEFAULT_STAFF_ROLES };
+      Object.entries(staffRoleDocs).forEach(([email, role]) => { roles[email] = role; });
+      return roles;
+    }
+    function staffRoleFor(email) {
+      return effectiveStaffRoles()[String(email || "").toLowerCase()] || "other";
+    }
+    // "guest" = not signed in (e.g. the shop TV); admins are treated like shipping.
+    function myNotifyRole() {
+      if (!currentUser) return "guest";
+      if (isCurrentUserAdmin()) return "shipping";
+      return staffRoleFor(currentUser.email);
+    }
     const DEFAULT_MAP_APP = "google";
     const USER_PROFILE_COLLECTION = "userProfiles";
 
     const ACTOR_NAME = "Shipping";
     const DENVER_TZ = "America/Denver";
     const HOME_BASE_ADDRESS = "2965 S 27th Ave, Greeley, CO";
-    const CODE_VERSION = "2026.10.27 — Routes job selection and assignment fix";
+    const CODE_VERSION = "2026.12.09 — Notifications by role (shipping, drivers, everyone else)";
     const GEOCODE_CACHE_KEY = "pioneerDeliveryGeocodeCacheV1";
     let hasLoadedInitialSnapshot = false;
     let completedRolloverRepairInProgress = false;
@@ -4103,22 +4143,88 @@
       liveAlertOverlay.classList.remove("show");
     }
 
+    const myRecentWrites = new Map();
+    // Decides whether this person gets a pop-up for a change, and which kind:
+    //  - Shipping & admins: anything added by someone outside shipping (any route, any day)
+    //  - Drivers: only pickups for today (earlier-added pickups come as the morning "Pickup Today" card)
+    //  - Everyone else signed in: only changes to jobs they added themselves
+    //  - Not signed in (shop TV): today's local-run adds and changes, as before
+    function alertKindFor(changeType, job) {
+      const role = myNotifyRole();
+      const today = getDenverTodayString();
+      const done = job.status === "delivered" || job.status === "pickedUp" || !!job.deliveredAt;
+      if (role === "shipping") {
+        return changeType === "added" && staffRoleFor(job.createdByEmail) !== "shipping" ? "added" : null;
+      }
+      if (role === "driver") {
+        return changeType === "added" && job.isPickup && job.deliveryDate === today && isLocalRoute(job.route) && !done ? "pickup" : null;
+      }
+      if (role === "other") {
+        if (job.createdByUid !== currentUser.uid || changeType !== "modified") return null;
+        return done ? "completed" : "modified";
+      }
+      if (job.deliveryDate !== today || !isLocalRoute(job.route) || done) return null;
+      return changeType;
+    }
+
     function showLiveAlert(kind, job) {
       if (!job) return;
 
       if (liveAlertTimer) clearTimeout(liveAlertTimer);
 
-      const isNew = kind === "added";
+      const isNew = kind === "added" || kind === "pickup";
+      const name = job.customerName || "Delivery";
+      const pickupWord = job.isPickup || job.route === "Customer Pickup" ? "picked up" : "delivered";
+      const addedBy = job.createdByEmail ? ` by ${job.createdByEmail.split("@")[0]}` : "";
       liveAlertCard.classList.toggle("is-new", isNew);
       liveAlertCard.classList.toggle("is-updated", !isNew);
-      liveAlertLabel.textContent = isNew ? "New Delivery" : "Delivery Updated";
-      liveAlertTitle.textContent = isNew
-        ? `${job.customerName || "Delivery"} was just added`
-        : `${job.customerName || "Delivery"} was just updated`;
+      liveAlertLabel.textContent = { added: job.isPickup ? "New Pickup" : "New Delivery", pickup: "Pickup Today", completed: "Your Job Is Done", modified: "Delivery Updated" }[kind] || "Delivery Updated";
+      liveAlertTitle.textContent = {
+        added: `${name} was just added${addedBy}`,
+        pickup: `Pickup today: ${name}`,
+        completed: `${name} was marked ${pickupWord}`,
+        modified: `${name} was just updated`
+      }[kind] || `${name} was just updated`;
       liveAlertCustomer.textContent = job.customerName || "—";
       liveAlertRoute.textContent = job.route || "—";
       liveAlertDate.textContent = formatDateLabel(job.deliveryDate || currentDenverDate);
 
+      liveAlertOverlay.classList.add("show");
+      liveAlertTimer = null;
+    }
+
+    // ---------- "Pickup Today" reminder ----------
+    // Pickups added before their day don't pop up when added; each device shows them
+    // once on the morning of the pickup day instead.
+    function denverDateKeyFromMillis(ms) {
+      return ms ? new Intl.DateTimeFormat("en-CA", {timeZone: DENVER_TZ, year: "numeric", month: "2-digit", day: "2-digit"}).format(new Date(ms)) : "";
+    }
+    function showPickupDayReminder() {
+      if (!hasLoadedInitialSnapshot || myNotifyRole() !== "driver") return;
+      const today = getDenverTodayString();
+      const due = jobs.filter(job =>
+        job.isPickup && job.deliveryDate === today && job.status === "active" && isLocalRoute(job.route) &&
+        denverDateKeyFromMillis(getTimestampMillis(job.createdAt)) < today);
+      if (!due.length) return;
+      const storeKey = "pioneerPickupReminder:" + today;
+      let seen = [];
+      try { seen = JSON.parse(localStorage.getItem(storeKey) || "[]"); } catch (e) { seen = []; }
+      const fresh = due.filter(job => !seen.includes(job.id));
+      if (!fresh.length) return;
+      try {
+        localStorage.setItem(storeKey, JSON.stringify([...seen, ...fresh.map(job => job.id)]));
+        Object.keys(localStorage).filter(k => k.startsWith("pioneerPickupReminder:") && k !== storeKey).forEach(k => localStorage.removeItem(k));
+      } catch (e) { /* private browsing: reminder may repeat on reload */ }
+      if (liveAlertTimer) clearTimeout(liveAlertTimer);
+      liveAlertCard.classList.add("is-new");
+      liveAlertCard.classList.remove("is-updated");
+      liveAlertLabel.textContent = "Pickup Today";
+      liveAlertTitle.textContent = due.length === 1
+        ? `Pickup today: ${due[0].customerName || "Pickup"}`
+        : `${due.length} pickups today`;
+      liveAlertCustomer.textContent = due.map(job => job.customerName || "Pickup").join(", ");
+      liveAlertRoute.textContent = [...new Set(due.map(job => job.route))].join(", ");
+      liveAlertDate.textContent = formatDateLabel(today);
       liveAlertOverlay.classList.add("show");
       liveAlertTimer = null;
     }
@@ -4577,6 +4683,8 @@
 
       return {
         id,
+        createdByUid: data.createdByUid || "",
+        createdByEmail: String(data.createdByEmail || "").toLowerCase(),
         dueDate: isValidDeliveryDate(data.dueDate) ? data.dueDate : "",
         driverTrip: data.driverTrip || null,
         customerName: data.customerName || "",
@@ -5357,7 +5465,59 @@
       renderAdminActionHistory();
     }
 
+    function watchStaffRoles(user) {
+      if (staffRolesSubscription) { staffRolesSubscription(); staffRolesSubscription = null; }
+      staffRoleDocs = {};
+      if (!user) { renderStaffRoles(); return; }
+      staffRolesSubscription = onSnapshot(collection(db, "staffRoles"), snapshot => {
+        staffRoleDocs = {};
+        snapshot.forEach(entry => { staffRoleDocs[entry.id] = entry.data().role; });
+        renderStaffRoles();
+      }, error => { console.warn("Staff roles unavailable; using defaults.", error.code); renderStaffRoles(); });
+    }
+
+    function renderStaffRoles() {
+      const list = document.getElementById("staffRolesList");
+      if (!list) return;
+      list.replaceChildren();
+      const labels = { shipping: "Shipping", driver: "Driver" };
+      Object.entries(effectiveStaffRoles()).filter(([, role]) => labels[role]).sort((a, b) => a[1].localeCompare(b[1]) || a[0].localeCompare(b[0])).forEach(([email, role]) => {
+        const row = document.createElement("p");
+        const label = document.createElement("span");
+        label.textContent = `${email} — ${labels[role]} `;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "delete-btn";
+        remove.textContent = "Remove";
+        remove.addEventListener("click", () => saveStaffRole(email, "other"));
+        row.append(label, remove);
+        list.appendChild(row);
+      });
+    }
+
+    async function saveStaffRole(email, role) {
+      const message = document.getElementById("staffRolesMessage");
+      if (!ensureAdminAccess()) return;
+      try {
+        await setDoc(doc(db, "staffRoles", email), { role, updatedBy: currentUser.uid, updatedAt: serverTimestamp() });
+        message.textContent = role === "other" ? `${email} is no longer shipping or a driver.` : `${email} is now ${role === "shipping" ? "Shipping" : "a Driver"}.`;
+        await logActivity("staff-role", "Staff role changed", `${email.split("@")[0]} set to ${role}.`);
+      } catch (error) {
+        console.error(error);
+        message.textContent = describeSaveError(error, "Could not save the role.");
+      }
+    }
+
+    document.getElementById("staffRolesForm").addEventListener("submit", event => {
+      event.preventDefault();
+      const email = document.getElementById("staffRoleEmail").value.trim().toLowerCase();
+      if (!/^[^\s@/]+@[^\s@/]+\.[^\s@/]+$/.test(email)) { document.getElementById("staffRolesMessage").textContent = "Enter a valid email address."; return; }
+      saveStaffRole(email, document.getElementById("staffRoleSelect").value);
+      event.target.reset();
+    });
+
     function watchAccountRole(user) {
+      watchStaffRoles(user);
       if (roleSubscription) { roleSubscription(); roleSubscription = null; }
       grantedAdmin = false;
       updateAccountUi(user);
@@ -7332,6 +7492,7 @@ Thank you.`;
         isRush,
         isPickup: pickupDeliveryInput.checked,
         order: nextOrder,
+        ...(currentUser ? { createdByUid: currentUser.uid, createdByEmail: String(currentUser.email || "").toLowerCase() } : {}),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       };
@@ -7866,7 +8027,12 @@ Thank you.`;
       rolloverUnfinishedJobsToToday(latestDenverDate);
       renderAll();
       setNotification(`Today's Schedule switched automatically to ${formatDateLabel(latestDenverDate)} using Denver time.`, "warning");
+      showPickupDayReminder();
     }
+    // Phones pause timers while asleep: check the day as soon as the page is shown again.
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") { checkForDateChange(); showPickupDayReminder(); }
+    });
 
     // Only recent and upcoming deliveries stay live on every screen (keeps database reads low).
     // Older history is loaded on demand by History and Admin searches.
@@ -7886,12 +8052,13 @@ Thank you.`;
           changes.forEach((change) => {
             if (change.type !== "added" && change.type !== "modified") return;
 
-            const normalized = normalizeJob(change.doc.id, change.doc.data());
-            const isTodayDelivery = normalized.deliveryDate === currentDenverDate;
-            const isAllowedPopupRoute = isLocalRoute(normalized.route);
-            const isDeliveredUpdate = normalized.status === "delivered" || !!normalized.deliveredAt;
+            // Never alert someone about their own change on this device.
+            if (change.doc.metadata.hasPendingWrites) { myRecentWrites.set(change.doc.id, Date.now()); return; }
+            if (myRecentWrites.has(change.doc.id) && Date.now() - myRecentWrites.get(change.doc.id) < 15000) { myRecentWrites.delete(change.doc.id); return; }
 
-            if (!isTodayDelivery || !isAllowedPopupRoute || isDeliveredUpdate) return;
+            const normalized = normalizeJob(change.doc.id, change.doc.data());
+            const kind = alertKindFor(change.type, normalized);
+            if (!kind) return;
 
             const changeMillis = Math.max(
               getTimestampMillis(normalized.updatedAt),
@@ -7901,7 +8068,7 @@ Thank you.`;
 
             if (!latestLiveAlert || changeMillis >= latestLiveAlert.changeMillis) {
               latestLiveAlert = {
-                kind: change.type,
+                kind,
                 job: normalized,
                 changeMillis
               };
@@ -7921,6 +8088,7 @@ Thank you.`;
 
         // The first result may come from the on-device copy; only count the server result as "loaded" so saved changes don't pop up as new.
         if (!snapshot.metadata.fromCache) hasLoadedInitialSnapshot = true;
+        if (!latestLiveAlert) showPickupDayReminder();
       },
       (error) => {
         console.error(error);
