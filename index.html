@@ -3744,7 +3744,7 @@
       "jsorelle@pioneerpresscolorado.com": "shipping",
       "shipping@pioneerpresscolorado.com": "shipping",
       "brent@pioneerpresscolorado.com": "shipping",
-      "ricardoruiz7908@gmail.com": "driver",
+      "ricardoruiz0920@gmail.com": "driver",
       "kevrazy@yahoo.com": "driver"
     };
     let staffRoleDocs = {};
@@ -3769,7 +3769,7 @@
     const ACTOR_NAME = "Shipping";
     const DENVER_TZ = "America/Denver";
     const HOME_BASE_ADDRESS = "2965 S 27th Ave, Greeley, CO";
-    const CODE_VERSION = "2026.12.09 — Notifications by role (shipping, drivers, everyone else)";
+    const CODE_VERSION = "2026.12.09 — Drivers follow Staff Roles (Ricardo new email)";
     const GEOCODE_CACHE_KEY = "pioneerDeliveryGeocodeCacheV1";
     let hasLoadedInitialSnapshot = false;
     let completedRolloverRepairInProgress = false;
@@ -6483,12 +6483,12 @@
     const ROUTE_DRIVERS = ['Ricardo', 'Kevin'];
     const ROUTE_TYPES = ['South', 'North/West', 'Local', 'Extra'];
     function canManageRoutes() {
-      return !!currentUser?.emailVerified && (isCurrentUserAdmin() ||
-        ['ricardoruiz7908@gmail.com','kevrazy@yahoo.com'].includes(String(currentUser.email || '').toLowerCase()));
+      // Drivers are whoever is marked Driver in User Settings › Staff Roles.
+      return !!currentUser?.emailVerified && (isCurrentUserAdmin() || staffRoleFor(currentUser.email) === 'driver');
     }
     function requireRouteAccess() {
       if (canManageRoutes()) return true;
-      setNotification('Only Ricardo, Kevin, and admins with verified accounts can edit or optimize routes.', 'danger');
+      setNotification('Only drivers and admins with verified accounts can edit or optimize routes.', 'danger');
       return false;
     }
     let routesDate = getDenverTodayString();
